@@ -1,0 +1,83 @@
+name: Windows x64 release package
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      # The version and target come from rust-toolchain.toml.
+      - name: Install the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          cargo build --release --locked -p larp 2>&1 | tee logs/build.log
+
+      - name: Tests
+        id: tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee logs/test.log
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'dist/LarpCity-1.2.4-arc'
+          New-Item -ItemType Directory -Force "$root/bin/dlss", "$root/bin/fsr", "$root/docs" | Out-Null
+          Copy-Item target/release/larp.exe "$root/bin/"
+          Copy-Item target/shader-replace "$root/bin/shader-replace" -Recurse
+          Copy-Item docs/launchers/*.bat $root
+          Copy-Item docs/*.md, docs/controls.example.ini "$root/docs/"
+          Copy-Item LICENSE, ARC-BUILD.md $root
+          # The Visual C++ runtime, so no redistributable has to be installed.
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          Copy-Item "$($crt.FullName)/*.dll" "$root/bin/"
+          & "$root/bin/larp.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "larp.exe --help failed: $LASTEXITCODE" }
+          Compress-Archive -Path $root -DestinationPath dist/LarpCity-1.2.4-arc-windows-x64.zip
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: LarpCity-1.2.4-arc-windows-x64
+          path: dist/LarpCity-1.2.4-arc-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: logs/
+
+      - name: Report test failures
+        if: steps.tests.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "::error::Tests failed (the package was still built). See test.log in build-logs."
+          exit 1
