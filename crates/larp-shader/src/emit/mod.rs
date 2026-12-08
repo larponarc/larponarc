@@ -123,7 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_uses_wave32, set_host_amd, set_host_max_wave};
+pub use lower::{
+    bvh_fences_enabled, heap_first_lane_enabled, host_is_intel, host_uses_wave32, lds_wave_fence_on, set_host_amd,
+    set_host_intel, set_host_max_wave,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -348,6 +351,11 @@ pub struct HostShader {
     /// those left out where no LDS write can lie since the halves last met
     /// (`lower::lds_left_out`). Zero for every other program.
     pub lds_meetings: [u32; 2],
+    /// Shared-memory fences (`dx.op.barrier` mode 8) emitted before LDS accesses of an unsplit
+    /// compute wave (`LARP_LDS_WAVE_FENCE`). Zero for every other program.
+    pub lds_fences: u32,
+    /// Total threads in the compute threadgroup (`x * y * z`), or 0 for non-compute stages.
+    pub cs_group_size: u32,
     /// The tables' constant views the program reads, each one it loads from
     /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
     /// the view in its table, the end of the bytes it reads there at
@@ -480,6 +488,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        lds_fences: 0,
+        cs_group_size: 0,
     })
 }
 
@@ -645,7 +655,7 @@ pub fn no_live_quads_key() -> Option<String> {
 /// quad partners of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT
 /// under Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
 fn live_quads_host() -> bool {
-    lower::host_is_amd() && !on_wine()
+    (lower::host_is_amd() && !on_wine()) || lower::host_is_intel()
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
@@ -1335,6 +1345,8 @@ fn emit_program(
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
+        lds_fences: l.lds_fences,
+        cs_group_size: l.cs_group_size,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };

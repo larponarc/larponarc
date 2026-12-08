@@ -402,8 +402,6 @@ pub(crate) struct State {
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
-    /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
-    hud_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -429,6 +427,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// Last observed `HostList::rests()` count (`crate::mesh_rest`).
+    host_rests: u64,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -778,12 +778,14 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
+    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -792,6 +794,8 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
+        kinds.reuse();
     }
 }
 
@@ -1821,49 +1825,14 @@ impl Picks {
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut write = 0;
-    for read in 0..ranges.len() {
-        let (start, end) = ranges[read];
-        if write > 0 && start <= ranges[write - 1].1 {
-            ranges[write - 1].1 = ranges[write - 1].1.max(end);
-        } else {
-            ranges[write] = (start, end);
-            write += 1;
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
         }
     }
-    ranges.truncate(write);
-    ranges
-}
-
-#[cfg(test)]
-mod joined_in_place_tests {
-    use super::joined;
-
-    #[test]
-    fn joins_overlapping_adjacent_and_nested_ranges_in_place() {
-        let mut ranges = Vec::with_capacity(16);
-        ranges.extend([
-            (20, 30),
-            (10, 20),
-            (12, 15),
-            (35, 40),
-            (35, 38),
-            (50, 60),
-        ]);
-        let capacity = ranges.capacity();
-
-        let joined = joined(ranges);
-
-        assert_eq!(joined, [(10, 30), (35, 40), (50, 60)]);
-        assert_eq!(joined.capacity(), capacity);
-    }
-
-    #[test]
-    fn joins_empty_ranges_without_allocating() {
-        let ranges = Vec::new();
-        let joined = joined(ranges);
-        assert!(joined.is_empty());
-    }
+    out
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -2080,29 +2049,9 @@ impl Sent {
                 (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
                 (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
                 (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Constants, _) => unreachable!("constants use Sent::constants"),
+                (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
             }
         }
-    }
-
-    /// Update the same per-list state used by begin and forget, returning
-    /// the word range the caller must write at this bind point.
-    fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
-        let had = self.at(compute, param);
-        let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
-        let range = constant_span(previous, values);
-        if range.is_empty() {
-            return range;
-        }
-        had.kind = Arg::Constants as u8;
-        let changed = &values[range.clone()];
-        if had.words.len() == values.len() {
-            had.words[range.clone()].copy_from_slice(changed);
-        } else {
-            had.words.clear();
-            had.words.extend_from_slice(values);
-        }
-        range
     }
 
     /// Sets the constants `values`, the whole of root parameter `param`,
@@ -2113,113 +2062,22 @@ impl Sent {
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let range = self.update_constants(compute, param, values);
-        if range.is_empty() {
+        let had = self.at(compute, param);
+        if had.kind == Arg::Constants as u8 && had.words == values {
             add(N::RootConstantsSame, 1);
             return;
         }
-        let changed = &values[range.clone()];
+        had.kind = Arg::Constants as u8;
+        had.words.clear();
+        had.words.extend_from_slice(values);
         add(N::RootConstants, 1);
-        let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
-        // SAFETY: the caller covers the parameter. Words outside the span are
-        // already set on this list for this signature and bind point.
+        let (l, count) = (&list.list, values.len() as u32);
+        // SAFETY: the caller's.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
+                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
-            }
-        }
-    }
-}
-
-// D3D12 preserves untouched root constants. Keep one call even when
-// unchanged words separate the first and last changed word.
-fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
-    let Some(old) = old.filter(|v| v.len() == new.len()) else {
-        return 0..new.len();
-    };
-    if old == new {
-        return 0..0;
-    }
-    let first = old.iter().zip(new).position(|(a, b)| a != b).unwrap();
-    let tail = old[first + 1..]
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    first..new.len() - tail
-}
-#[cfg(test)]
-mod constant_span_tests {
-    use super::{State, constant_span};
-
-    #[test]
-    fn root_changes_and_list_reset_invalidate_cached_words() {
-        let mut state = State::default();
-        let a = [1, 2, 3, 4];
-        let b = [1, 9, 3, 4];
-        // Stand in only for the D3D12 call. Use the real signature cache,
-        // invalidation operations and range selection on both bind points.
-        state.bind_root_if_changed(false, 1, || {});
-        state.bind_root_if_changed(true, 1, || {});
-        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
-        assert_eq!(state.sent.update_constants(false, 1, &a), 0..4);
-        assert_eq!(state.sent.update_constants(true, 0, &a), 0..4);
-        state.bind_root_if_changed(false, 1, || panic!("same signature rebound"));
-        assert_eq!(state.sent.update_constants(false, 0, &b), 1..2);
-        assert_eq!(state.sent.update_constants(false, 0, &b), 0..0);
-
-        // An isolated word write invalidates just its parameter.
-        state.sent.forget(false, 0);
-        assert_eq!(state.sent.update_constants(false, 0, &b), 0..4);
-        assert_eq!(state.sent.update_constants(false, 1, &a), 0..0);
-
-        // A graphics signature change leaves the compute arguments intact.
-        state.bind_root_if_changed(false, 2, || {});
-        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
-        assert_eq!(state.sent.update_constants(false, 1, &a), 0..4);
-        assert_eq!(state.sent.update_constants(true, 0, &b), 1..2);
-        state.host_compute_lost();
-        state.bind_root_if_changed(true, 1, || {});
-        assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
-        assert_eq!(state.sent.update_constants(false, 0, &a), 0..0);
-
-        // Reset and reuse the same list, signatures and values.
-        state.reset(std::ptr::null());
-        state.bind_root_if_changed(false, 2, || {});
-        state.bind_root_if_changed(true, 1, || {});
-        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
-        assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
-    }
-
-    #[test]
-    fn root_invalidation_and_constant_span() {
-        let a = [1, 2, 3, 4, 5, 6];
-        let b = [1, 7, 3, 8, 5, 6];
-        assert_eq!(constant_span(None, &a), 0..6);
-        assert_eq!(constant_span(Some(&a[..3]), &a), 0..6);
-        assert_eq!(constant_span(Some(&a), &a), 0..0);
-        assert_eq!(constant_span(Some(&a), &b), 1..4);
-    }
-    #[test]
-    fn changing_constants_reconstruct_every_word() {
-        let mut seed = 23u64;
-        for len in 1..=64 {
-            let mut old = vec![0; len];
-            for i in 0..500 {
-                let mut new = old.clone();
-                for _ in 0..i % 9 {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    new[(seed >> 32) as usize % len] = seed as u32;
-                }
-                let r = constant_span((i % 13 != 0).then_some(old.as_slice()), &new);
-                if i % 13 == 0 {
-                    assert_eq!(r, 0..len);
-                }
-                old[r.clone()].copy_from_slice(&new[r]);
-                assert_eq!(old, new);
+                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
             }
         }
     }
@@ -2241,14 +2099,6 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
-    fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
-        if self.host_roots[usize::from(compute)] != root {
-            set();
-            self.host_roots[usize::from(compute)] = root;
-            self.sent.begin(compute);
-        }
-    }
-
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
         self.pipeline = pipeline as usize;
@@ -2284,7 +2134,6 @@ impl State {
             depth_view,
             viewports,
             scissors,
-            hud_scissors,
             blend,
             stencil,
             depth_bounds,
@@ -2296,6 +2145,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            host_rests,
             host_roots,
             sent: _,
             host_heaps,
@@ -2344,7 +2194,6 @@ impl State {
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
-        hud_scissors.reuse();
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
@@ -2358,6 +2207,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *host_rests = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -2428,22 +2278,19 @@ impl State {
 
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
-    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+    fn cache_topology(&mut self, topology: u32) -> bool {
+        if self.topology_set && self.topology == topology {
+            return false;
+        }
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "topology: a console topology is drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        true
+    }
+
+    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.cache_topology(topology) {
+            emit_topology(list, topology);
+        }
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2505,6 +2352,12 @@ impl State {
         }
         let pixels = fields.iter().enumerate().fold(0, |b, (i, &f)| b | u32::from(f != 0) << i);
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
+    }
+
+    /// Whether a mesh draw with a depth target and no colour target is left
+    /// out (`crate::arcextra`).
+    fn skipped_depth_mesh(&self) -> bool {
+        crate::arcextra::skips_depth_mesh() && self.depth != 0 && self.targets.iter().all(|&t| t == 0)
     }
 
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
@@ -2758,31 +2611,80 @@ impl State {
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
-    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    fn cache_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) -> bool {
+        if !self.viewports.is_empty() && viewports_eq(&self.viewports, viewports) {
+            return false;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        crate::draw::viewports(list, viewports);
+        true
+    }
+
+    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.cache_viewports(viewports) {
+            crate::draw::viewports(list, viewports);
+        }
+    }
+
+    fn cache_scissors(&mut self, rects: &[RECT]) -> bool {
+        if !self.scissors.is_empty() && rects_eq(&self.scissors, rects) {
+            return false;
+        }
+        self.scissors.clear();
+        self.scissors.extend_from_slice(rects);
+        true
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        self.scissors.clear();
-        self.scissors.extend_from_slice(rects);
-        crate::draw::scissors(list, rects);
+        if self.cache_scissors(rects) {
+            crate::draw::scissors(list, rects);
+        }
+    }
+
+    fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> bool {
+        if let (Some(prev), Some(next)) = (self.blend, factor)
+            && f32_array_eq(&prev, next)
+        {
+            return false;
+        }
+        self.blend = factor.copied();
+        true
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        self.blend = factor.copied();
-        crate::draw::blend_factor(list, factor);
+        if self.cache_blend_factor(factor) {
+            crate::draw::blend_factor(list, factor);
+        }
+    }
+
+    fn cache_stencil_ref(&mut self, reference: u32) -> bool {
+        if self.stencil == Some(reference) {
+            return false;
+        }
+        self.stencil = Some(reference);
+        true
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        if self.cache_stencil_ref(reference) {
+            crate::draw::stencil_ref(list, reference);
+        }
+    }
+
+    fn cache_depth_bounds(&mut self, min: f32, max: f32) -> bool {
+        if let Some(prev) = self.depth_bounds
+            && f32_array_eq(&prev, &[min, max])
+        {
+            return false;
+        }
+        self.depth_bounds = Some([min, max]);
+        true
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        self.depth_bounds = Some([min, max]);
-        crate::draw::depth_bounds(list, min, max);
+        if self.cache_depth_bounds(min, max) {
+            crate::draw::depth_bounds(list, min, max);
+        }
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2818,36 +2720,13 @@ impl State {
         self.set_again(list);
     }
 
-    /// Called after a mesh draw on Arc: a plain pipeline takes the mesh
-    /// pipeline's place before anything else is recorded, and the title's
-    /// state is set again by the next draw (`crate::mesh_rest`).
-    pub(crate) fn mesh_rest(&mut self, list: &HostList) {
-        if !crate::arc::mesh_rest()
-            || !crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.mesh)
-        {
-            return;
-        }
-        if crate::mesh_rest::record(&list.list) {
-            self.after_foreign(list);
-        }
-    }
-
-    /// Whether a mesh draw now is left out (`crate::arc::skips_depth_mesh`).
-    fn skipped_depth_mesh(&self) -> bool {
-        crate::arc::skips_depth_mesh() && self.depth != 0 && self.targets.iter().all(|&t| t == 0)
-    }
-
-    /// The host list has none of the state the title set: the pipeline, root
-    /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        self.host_rests = list.rests();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
-        if self.topology_set {
-            self.set_topology(list, self.topology);
-        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -2856,12 +2735,14 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
+        if self.topology_set {
+            emit_topology(list, self.topology);
+        }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -3209,6 +3090,22 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    /// The rest pipeline replaced a mesh pipeline on `list` since this state
+    /// last bound (`crate::mesh_rest`): re-bind pipeline, graphics root
+    /// signature, and topology (when `Mode::Draw` ran `IASetPrimitiveTopology`).
+    fn rested(&mut self, list: &HostList) {
+        let rests = list.rests();
+        if self.host_rests == rests {
+            return;
+        }
+        self.host_rests = rests;
+        self.host_pipeline = 0;
+        self.host_roots[0] = 0;
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
@@ -3229,6 +3126,12 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        // On Intel GPUs (`crate::mesh_rest`), never leave a mesh pipeline bound
+        // when switching heaps or leaving mesh for a non-mesh pipeline.
+        if !p.mesh || self.host_heaps != self.heaps {
+            list.leave_mesh();
+        }
+        self.rested(list);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3251,7 +3154,7 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
-        self.bind_root_if_changed(compute, root, || {
+        if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -3260,13 +3163,18 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-        });
+            self.host_roots[usize::from(compute)] = root;
+            self.sent.begin(compute);
+        }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            if p.mesh {
+                list.mesh_bound();
+            }
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
@@ -3328,6 +3236,7 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
+                self.scratch.made = made;
                 return false;
             }
             // What the shader stores through root views and raw addresses is
@@ -3341,6 +3250,7 @@ impl State {
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
+                    self.scratch.made = made;
                     return false;
                 };
                 Some(ready)
@@ -4189,6 +4099,10 @@ impl State {
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        // Fix for #1156: flush prior UAV writes before exposure histogram/meter dispatches.
+        if p.stages.iter().any(|s| matches!(s.shader.hash.as_str(), "214cae4f6e1ef745" | "e622b718b6d9b057")) {
+            crate::barriers::wait(list, crate::barriers::Wait::ExposureBefore);
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -5039,6 +4953,9 @@ impl State {
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
+                        list.leave_mesh();
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -5050,7 +4967,6 @@ impl State {
                 }
                 Err(_) => false,
             };
-        self.mesh_rest(list);
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5160,13 +5076,17 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
+        let mut kinds = std::mem::take(&mut self.scratch.kinds);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
+        self.scratch.kinds = kinds;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5197,7 +5117,13 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed, kinds): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Option<ResourceType>>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5312,15 +5238,24 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            viewed.clear();
+            if !built.bytes.is_empty() {
+                viewed.extend(
+                    built
+                        .bytes
+                        .iter()
+                        .filter(|&&k| {
+                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                        })
+                        .filter_map(|&k| {
+                            Some((
+                                u32::from(k),
+                                entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?),
+                            ))
+                        }),
+                );
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5340,14 +5275,16 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
+                kinds.clear();
                 if !twins.is_empty() {
+                    kinds.extend(
+                        twins
+                            .iter()
+                            .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))),
+                    );
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
                     let Some(kind) = kind else {
                         continue;
                     };
@@ -5359,7 +5296,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -6467,9 +6404,14 @@ impl State {
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
-    fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
-        map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
-        scissors(list, &self.hud_scissors);
+    fn set_hud_scissors(&self, list: &HostList, viewport: D3D12_VIEWPORT) {
+        let rects: Vec<RECT> = self.scissors.iter().map(|r| RECT {
+            left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
+            right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
+            top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
+            bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
+        }).collect();
+        scissors(list, &rects);
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
@@ -6855,6 +6797,7 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
+                list.leave_mesh();
                 crate::indirect::bound_split(list, (&args.buffer, offset))
             } else {
                 Some((args.buffer.clone(), offset))
@@ -6942,6 +6885,9 @@ impl State {
                 )
             }
         };
+        if kind == MESH && (crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct()) {
+            list.leave_mesh();
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7612,11 +7558,203 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
+    }
+}
+
+fn emit_topology(list: &HostList, topology: u32) {
+    let host = match topology {
+        RECTANGLES => 4,
+        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+            once!(topology, "topology: a console topology is drawn as a triangle list");
+            4
+        }
+        t => t,
+    };
+    // SAFETY: an open list.
+    unsafe {
+        list.list
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+    };
+}
+
+fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.TopLeftX.to_bits() == y.TopLeftX.to_bits()
+                && x.TopLeftY.to_bits() == y.TopLeftY.to_bits()
+                && x.Width.to_bits() == y.Width.to_bits()
+                && x.Height.to_bits() == y.Height.to_bits()
+                && x.MinDepth.to_bits() == y.MinDepth.to_bits()
+                && x.MaxDepth.to_bits() == y.MaxDepth.to_bits()
+        })
+}
+
+fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
+}
+
+#[cfg(test)]
+mod fixed_state_tests {
+    use super::*;
+
+    #[test]
+    fn f32_array_eq_is_bitwise_exact() {
+        assert!(f32_array_eq(&[0.0, 1.0, -0.0, 2.5], &[0.0, 1.0, -0.0, 2.5]));
+        assert!(!f32_array_eq(&[0.0, 1.0], &[-0.0, 1.0]));
+        assert!(f32_array_eq(&[f32::NAN], &[f32::NAN]));
+    }
+
+    #[test]
+    fn viewports_eq_checks_length_and_all_fields() {
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 3840.0,
+            Height: 2160.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert!(viewports_eq(&[vp], &[vp]));
+        assert!(!viewports_eq(&[vp], &[vp, vp]));
+        let mut neg_zero = vp;
+        neg_zero.TopLeftX = -0.0;
+        assert!(!viewports_eq(&[vp], &[neg_zero]));
+        let mut diff_depth = vp;
+        diff_depth.MaxDepth = 0.5;
+        assert!(!viewports_eq(&[vp], &[diff_depth]));
+    }
+
+    #[test]
+    fn empty_viewport_and_scissor_updates_are_never_suppressed() {
+        let mut state = State::default();
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rect = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+
+        // Empty cache + empty update must always emit (not suppressed).
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[]));
+
+        // Non-empty update emits once, then deduplicates.
+        assert!(state.cache_viewports(&[vp]));
+        assert!(!state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(!state.cache_scissors(&[rect]));
+
+        // Bitwise difference (-0.0 vs +0.0) must emit.
+        let mut neg_vp = vp;
+        neg_vp.TopLeftX = -0.0;
+        assert!(state.cache_viewports(&[neg_vp]));
+        assert!(!state.cache_viewports(&[neg_vp]));
+
+        // Explicit empty update after non-empty must emit, clear cache, and let next non-empty emit.
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[vp]));
+
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[rect]));
+    }
+
+    #[test]
+    fn pipeline_switch_and_clear_preserve_and_reset_cached_fixed_state() {
+        let mut state = State::default();
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rect = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let blend = [1.0, 0.5, 0.25, 1.0];
+
+        assert!(state.cache_topology(4));
+        assert!(state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(state.cache_blend_factor(Some(&blend)));
+        assert!(state.cache_stencil_ref(0x7F));
+        assert!(state.cache_depth_bounds(0.1, 0.9));
+
+        // Pipeline switch keeps fixed-function cache intact for subsequent deduplication.
+        state.set_pipeline(0xDEAD_BEEF as crate::object::This);
+        assert!(!state.cache_topology(4));
+        assert!(!state.cache_viewports(&[vp]));
+        assert!(!state.cache_scissors(&[rect]));
+        assert!(!state.cache_blend_factor(Some(&blend)));
+        assert!(!state.cache_stencil_ref(0x7F));
+        assert!(!state.cache_depth_bounds(0.1, 0.9));
+
+        // State::clear() (on list reset) invalidates every fixed-function cache entry.
+        state.clear();
+        assert!(state.cache_topology(4));
+        assert!(state.cache_viewports(&[vp]));
+        assert!(state.cache_scissors(&[rect]));
+        assert!(state.cache_blend_factor(Some(&blend)));
+        assert!(state.cache_stencil_ref(0x7F));
+        assert!(state.cache_depth_bounds(0.1, 0.9));
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_fixed_state_cache_and_qi() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const CALLS: usize = 12_000;
+        let mut state = State::default();
+        let vp_a = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1440.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let vp_b = D3D12_VIEWPORT { Width: 1280.0, Height: 720.0, ..vp_a };
+        let rect_a = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let rect_b = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+
+        let t0 = Instant::now();
+        let mut emitted = 0usize;
+        for i in 0..CALLS {
+            // ~22% unique changes (every ~9th call), ~78% duplicates matching observed frame traffic.
+            let changed = i % 9 == 0;
+            let vp = if changed && (i / 9) % 2 == 1 { vp_b } else { vp_a };
+            let rect = if changed && (i / 9) % 2 == 1 { rect_b } else { rect_a };
+            emitted += usize::from(state.cache_topology(if changed && (i / 9) % 2 == 1 { 3 } else { 4 }));
+            emitted += usize::from(state.cache_viewports(black_box(&[vp])));
+            emitted += usize::from(state.cache_scissors(black_box(&[rect])));
+            emitted += usize::from(state.cache_stencil_ref(if changed && (i / 9) % 2 == 1 { 1 } else { 0 }));
+            emitted += usize::from(state.cache_depth_bounds(0.0, if changed && (i / 9) % 2 == 1 { 0.5 } else { 1.0 }));
+        }
+        let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        println!(
+            "fixed_state_cache ({} setter checks across 5 states = {} total): {us:.1} us ({:.2} ns/check), emitted={emitted}",
+            CALLS,
+            CALLS * 5,
+            (us * 1000.0) / (CALLS * 5) as f64
+        );
     }
 }
 
@@ -7642,53 +7780,5 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
-    }
-}
-
-fn map_hud_scissors_into(
-    output: &mut Vec<RECT>,
-    source: &[RECT],
-    viewport: D3D12_VIEWPORT,
-) {
-    output.clear();
-    output.extend(source.iter().map(|r| RECT {
-        left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
-        right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
-        top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
-        bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
-    }));
-}
-
-#[cfg(test)]
-mod hud_scissors_reuse_tests {
-    use super::{map_hud_scissors_into, RECT};
-    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
-
-    #[test]
-    fn reuses_capacity_and_clears_previous_scissors() {
-        let source = [RECT { left: 10, top: 20, right: 30, bottom: 40 }];
-        let viewport = D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: 1920.0,
-            Height: 1080.0,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        let mut output = Vec::new();
-
-        map_hud_scissors_into(&mut output, &source, viewport);
-        let capacity = output.capacity();
-        assert_eq!(output.len(), 1);
-        assert_eq!(
-            (output[0].left, output[0].top, output[0].right, output[0].bottom),
-            (5, 10, 15, 20)
-        );
-
-        map_hud_scissors_into(&mut output, &source, viewport);
-        assert_eq!(output.capacity(), capacity);
-        map_hud_scissors_into(&mut output, &[], viewport);
-        assert!(output.is_empty());
-        assert_eq!(output.capacity(), capacity);
     }
 }

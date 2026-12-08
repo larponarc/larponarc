@@ -64,8 +64,11 @@ fn select_index<T: AsRef<str>>(
         s.map(str::trim).filter(|tag| !tag.is_empty())
     }
     let idx = match non_empty(explicit).or_else(|| non_empty(env)) {
-        Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => find_index(tag),
-        _ => system.into_iter().find_map(|tag| find_index(tag.as_ref())),
+        Some(tag) if tag.eq_ignore_ascii_case("auto") || tag.eq_ignore_ascii_case("system") => {
+            system.into_iter().find_map(|tag| find_index(tag.as_ref()))
+        }
+        Some(tag) => find_index(tag),
+        None => Some(ENGLISH),
     };
     idx.unwrap_or(ENGLISH)
 }
@@ -79,13 +82,14 @@ pub fn initialize(explicit: Option<&str>) {
 }
 
 /// Switches the active language at runtime (for example from the F10 settings menu).
-/// Passing `None`, `"auto"`, or `"system"` falls back to the OS language.
+/// Passing `None` defaults to English; `"auto"` or `"system"` uses the OS language.
 pub fn set_language(tag: Option<&str>) {
     let idx = match tag.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system") => {
-            find_index(t).unwrap_or(ENGLISH)
+        Some(t) if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("system") => {
+            system_languages().into_iter().find_map(|t| find_index(&t)).unwrap_or(ENGLISH)
         }
-        _ => system_languages().into_iter().find_map(|t| find_index(&t)).unwrap_or(ENGLISH),
+        Some(t) => find_index(t).unwrap_or(ENGLISH),
+        None => ENGLISH,
     };
     SELECTED.store(idx, Ordering::Release);
 }
@@ -242,6 +246,8 @@ mod tests {
             "zh-CN"
         );
         assert_eq!(tag(select_index(None, Some("SYSTEM"), ["de-DE"])), "de");
+        // Unset explicit + unset env defaults to English rather than OS locale.
+        assert_eq!(tag(select_index(None, None, ["ru-RU"])), "en");
         // An unknown explicit tag falls back to English rather than picking a different language.
         assert_eq!(tag(select_index(Some("xx-YY"), Some("zh-CN"), ["zh-CN"])), "en");
     }
@@ -283,7 +289,7 @@ mod tests {
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
-        assert_eq!(CATALOGS.len(), 11, "expected 11 bundled languages");
+        assert_eq!(CATALOGS.len(), 10, "expected 10 bundled languages");
         let mut seen_names = Vec::<&str>::new();
         for locale in CATALOGS {
             for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {

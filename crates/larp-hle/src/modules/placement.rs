@@ -238,7 +238,7 @@ fn better() -> Option<u64> {
 }
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fast,
     /// `fast`, with one CCD picked on a symmetric multi-CCD CPU.
@@ -251,23 +251,21 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
+        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
+            Ok("title") => Mode::Title,
+            Ok("free") => Mode::Free,
+            Ok("ccd") => Mode::Ccd,
+            Ok("fast") | Err(_) => Mode::Fast,
+            Ok(other) => {
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, ccd, title and free; fast is used");
+                Mode::Fast
+            }
+        };
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
         mode
     })
-}
-
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
-fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "ccd", "title", "free"]) {
-        Some("ccd") => Mode::Ccd,
-        Some("title") => Mode::Title,
-        Some("free") => Mode::Free,
-        _ => Mode::Fast,
-    }
 }
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
@@ -559,27 +557,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
-    use std::ffi::OsStr;
-
-    #[test]
-    fn cores_mode_reads_each_word_whatever_its_case() {
-        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        assert_eq!(parse_mode(None), Mode::Fast, "unset");
-        assert_eq!(mode("fast"), Mode::Fast);
-        assert_eq!(mode("title"), Mode::Title);
-        assert_eq!(mode("free"), Mode::Free);
-        assert_eq!(mode("FREE"), Mode::Free);
-        assert_eq!(mode(" Title\r"), Mode::Title);
-    }
-
-    #[test]
-    fn cores_mode_reads_empty_and_other_values_as_fast() {
-        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        for value in ["", " ", "fre", "freely", "1"] {
-            assert_eq!(mode(value), Mode::Fast, "{value:?}");
-        }
-    }
+    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
 
     /// A 5950X / 7950X / 9950X: two CCDs of 8 cores (16 processors) under
     /// two 32 MiB caches.

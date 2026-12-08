@@ -1831,7 +1831,10 @@ void comp_main()
                     {
                     }
                     rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                    rq_t = rq.CommittedRayT();
+                    [branch] if (rq_hit)
+                    {
+                        rq_t = rq.CommittedRayT();
+                    }
                 }
                 uint _5017 = rq_hit ? asuint(rq_t) : _2224;
                 uint _5018 = rq_hit ? 1u : 0u;
@@ -1942,6 +1945,7 @@ void comp_main()
     precise float _5311 = _5276 * _5276;
     float _5312 = WaveActiveSum(_5311);
     uint4 _5313 = WaveActiveBallot(true);
+    uint tile_word_w = 0u; // larp: lane-local copy of the tile word (see below)
     if (_189)
     {
         uint _5324 = min(asuint(asfloat(_47.Load<uint>((min((((_96 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -2053,6 +2057,7 @@ void comp_main()
             uint _5526 = _5519 ? uint(asfloat(_5519 ? asuint(_5521) : asuint(_5382))) : _5518;
             uint _5529 = (!_5519) ? (256u + _5526) : _5526;
             _67[0u] = _5529;
+            tile_word_w = _5529;
             uint _5613;
             if (_5519)
             {
@@ -2094,7 +2099,11 @@ void comp_main()
             heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5364, _5365)] = asfloat(_5613).xxxx;
         }
     }
-    uint _5692 = _67[0u];
+    // larp: the tile's word above is written by the _189 lane alone and read by all with no barrier between,
+    // a race on the host (the console's wave ran in lockstep). Take it from the writing lane instead.
+    uint4 tile_writer = WaveActiveBallot(_189);
+    uint tile_word = (tile_writer.x != 0u) ? WaveReadLaneAt(tile_word_w, firstbitlow(tile_writer.x)) : _67[0u];
+    uint _5692 = tile_word;
     if (!(256u > _5692))
     {
         uint4 _5703 = asuint(table_cbv(asuint(asfloat(_47.Load<uint>((_5120 >> 2u) * 4 + 0))), 5u));
@@ -2222,14 +2231,14 @@ void comp_main()
         if (_5279 == 0u)
         {
             uint _6138;
-            if (256u > _67[0u])
+            if (256u > tile_word)
             {
                 _6138 = 0u;
             }
             else
             {
                 heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5952, _5935)] = asfloat(uint(mad(255.0f, _5997, 0.5f))).xxxx;
-                _6138 = (255u < _67[0u]) ? 4294967295u : 0u;
+                _6138 = (255u < tile_word) ? 4294967295u : 0u;
             }
             if (4294967295u == _6138)
             {
@@ -2254,7 +2263,7 @@ void comp_main()
             {
                 _6042 = 998277249u;
             }
-            if (!(256u > _67[0u]))
+            if (!(256u > tile_word))
             {
                 precise float _6047 = (-1.0f) + asfloat(_6001 ? _5998 : _5277);
                 uint _6053 = min(asuint(asfloat(_47.Load<uint>((_133 >> 2u) * 4 + 0))), NULL_SLOT);

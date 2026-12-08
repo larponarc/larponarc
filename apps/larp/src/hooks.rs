@@ -492,6 +492,193 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     );
 }
 
+/// `sub_140BC0380(this, size, slot)` as it was.
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's recursive critical section, as the image has it: the
+/// object, the lock and the unlock.
+static ALLOCATOR_LOCK_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_LOCK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's capacity, watermark and two list heads, and whether the
+/// one-shot log of them has run.
+static RANGE_GLOBALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static RANGE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The slot ensure's arguments and result, and the lock's one argument.
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type LockFn = unsafe extern "system" fn(usize);
+
+/// Says once what the allocator's globals hold: the node array's capacity,
+/// the free-range watermark and the two reserved list heads, and whether the
+/// heads are the init's adjacent top pair (values `capacity-2`/`capacity-1`,
+/// one apart, as the init at `+0x5BA9270` sets them — the globals themselves
+/// sit two bytes apart, `0x908f030`/`0x908f032`). That is what makes the
+/// free-node patch's `jbe` exactly the out-of-range half rather than a
+/// guess (issue #395, S2 §2.2).
+fn range_geometry_once() {
+    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the title's four globals in its mapped image, read as the title
+    // writes them (a u32 and three u16); this is a diagnostic of values the
+    // allocator keeps for the run.
+    let (capacity, watermark, head_a, head_b) = unsafe {
+        (
+            (RANGE_GLOBALS[0].load(Ordering::Relaxed) as *const u32).read_volatile(),
+            (RANGE_GLOBALS[1].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[2].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[3].load(Ordering::Relaxed) as *const u16).read_volatile(),
+        )
+    };
+    tracing::info!(
+        capacity,
+        watermark,
+        head_a,
+        head_b,
+        "hook: range allocator's nodes, watermark, heads (heads adjacent, capacity-2/capacity-1: {})",
+        head_a.wrapping_add(1) == head_b
+    );
+}
+
+/// In place of `sub_140BC0380`: the slot's A and B sizes are read, the four
+/// free/alloc helpers are called and the tail call runs as one step under the
+/// allocator's own lock, so two workers cannot both pass the size test on one
+/// slot and overwrite a live node (issue #395: a list cycle a walker spins on,
+/// or a dangling -1 link whose merge writes 20 bytes times 0xFFFFFFFF past the
+/// array). The helpers take the same object and it is recursive (the lock at
+/// `+0x4B40` counts its owner's re-entries), so their own lock/unlock nest.
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    // SAFETY: all three are stored before the detour is placed and never change.
+    let (lock, unlock, original) = unsafe {
+        (
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_LOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_UNLOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, SlotEnsureFn>(SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire)),
+        )
+    };
+    let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
+    range_geometry_once();
+    // SAFETY: the allocator's own object and entry points, and the body as it
+    // was with its own arguments.
+    unsafe {
+        lock(object);
+        let out = original(this, size, slot);
+        unlock(object);
+        out
+    }
+}
+
+/// Wraps the title's 16-bit range allocator's slot ensure in the allocator's
+/// own lock and makes its free-node check reject the -1 link, in the image at
+/// `base`, if it is a build we have them for
+/// (`larp_game::hooks::RangeAllocator`). Without the first, two workers can
+/// both pass the slot size test and overwrite a live node: the free lists take
+/// a cycle (a walker spins for good) or a link becomes -1 (the merge scales it
+/// by the node's 20 bytes and writes far outside the array). Without the
+/// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
+/// that merge. Call before the title runs.
+///
+/// Ported from Victory-xmem's `crates/victory-loader/src/range_allocator.rs`
+/// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// the same two fixes at the same three RVAs, with `larp_loader::detour`
+/// building the relay, the copy of the displaced prologue and the jump back,
+/// so no page is written executable and writable at once and no hand-written
+/// trampoline is needed.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "#395's hang and its -1 crash are not fixed";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
+        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+        return;
+    };
+    for (slot, rva) in RANGE_GLOBALS.iter().zip([r.capacity, r.watermark, r.head_a, r.head_b]) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
+    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
+    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
+    let f = &r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the entry bytes are whole instructions with no rip-relative operand and
+    // no branch into them, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            "hook: range allocator's slot ensure runs under the allocator's lock (the race between workers is gone)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's slot ensure at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+    let p = &r.is_free_node_head;
+    // SAFETY: as above; the patch replaces bytes it compares first with as many.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", p.rva),
+            "hook: range allocator's free-node check rejects the -1 link (the merge's wild write is unreachable from there)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
+            p.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::RETAIL_BUILD;
+
+    fn range_allocator() -> larp_game::hooks::RangeAllocator {
+        larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
+    }
+
+    /// The free-node patch changes one byte of the check, `je` to `jbe`: same
+    /// length, same target, so the free set only ever narrows (issue #395).
+    #[test]
+    fn the_free_node_check_rejects_the_negative_index() {
+        let p = range_allocator().is_free_node_head;
+        assert_eq!(p.old.len(), p.new.len());
+        assert_eq!(p.old[7], 0x74, "je short");
+        assert_eq!(p.new[7], 0x76, "jbe short");
+        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
+        assert_eq!(p.old[8], p.new[8], "the same target");
+        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
+    }
+
+    /// The slot ensure's prologue is whole instructions that fit a detour's
+    /// displacement (5 to 19 bytes) and hold no RIP-relative operand, so the
+    /// detour can move it to its copy (`larp_loader::detour`).
+    #[test]
+    fn the_slot_ensure_prologue_fits_a_detour() {
+        let f = range_allocator().slot_ensure;
+        assert_eq!(f.entry.len(), 15);
+        assert!((5..=19).contains(&f.entry.len()));
+        assert!(f.rip_relative.is_empty());
+    }
+
+    /// The allocator's globals sit where the init reads and writes them: the
+    /// capacity's dword, then the watermark and the two heads as u16s. The
+    /// globals sit two bytes apart (`+0x14`/`+0x16` from the capacity's
+    /// RVA); their VALUES are `capacity-2`/`capacity-1`, adjacent, which is
+    /// what `jbe` relies on.
+    #[test]
+    fn the_allocator_geometry_is_the_one_the_init_sets() {
+        let r = range_allocator();
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.capacity + 0x14);
+        assert_eq!(r.head_b, r.capacity + 0x16);
+        assert_eq!(r.head_b - r.head_a, 2);
+    }
+}
+
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
 static RELEASE: AtomicUsize = AtomicUsize::new(0);
@@ -1046,10 +1233,7 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => {
-            larp_hle::modules::d3d12x::render_phases_hooked();
-            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva)
-        }
+        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -2661,6 +2845,44 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
+    }
+}
+
+/// What stands there on a host without `clzero`: the same bytes zeroed by
+/// one `rep stosb` (`rdi` and `rcx` kept in `r8` and `r9`, which the routine
+/// leaves dead), then a jump behind the loops. Nothing on the stack.
+#[rustfmt::skip]
+const STATE_RESET_CODE: [u8; 30] = [
+    0x49, 0x89, 0xf8,             // mov r8, rdi
+    0x49, 0x89, 0xc9,             // mov r9, rcx
+    0x48, 0x89, 0xc7,             // mov rdi, rax
+    0x48, 0x83, 0xe7, 0xc0,       // and rdi, -64
+    0xb9, 0x00, 0x74, 0x00, 0x00, // mov ecx, 7400h
+    0x31, 0xc0,                   // xor eax, eax
+    0xf3, 0xaa,                   // rep stosb
+    0x4c, 0x89, 0xc7,             // mov rdi, r8
+    0x4c, 0x89, 0xc9,             // mov rcx, r9
+    0xeb, 0x6e,                   // jmp short 0x4e8aafc
+];
+
+/// Replaces the `clzero` loops of the title's state-block reset in the image
+/// at `base` on a processor without `clzero` (any but AMD's Zen and later:
+/// CPUID 0x8000_0008, EBX bit 0), where each loop is an illegal-instruction
+/// exception that the loader's handler does in software. Call before the
+/// title runs.
+pub fn state_reset_zeroing(blake3_hex: &str, base: usize) {
+    use std::arch::x86_64::__cpuid;
+    #[allow(unused_unsafe)]
+    let clzero = unsafe { __cpuid(0x8000_0000).eax >= 0x8000_0008 && __cpuid(0x8000_0008).ebx & 1 != 0 };
+    if blake3_hex != RETAIL_BUILD || clzero {
+        return;
+    }
+    // The first of the routine's five loops (build 1.0.2.1), entered with `rax = rcx + 0x40`.
+    let at = base + 0x04e8_aa70;
+    let done = unsafe { larp_loader::patch(at, &(at as *const [u8; 30]).read_unaligned(), &STATE_RESET_CODE) };
+    match done {
+        Ok(()) => tracing::info!("hook: patch clzero in the state-reset loop"),
+        Err(e) => tracing::warn!("hook: the state reset's clzero loops not replaced: {e}"),
     }
 }
 

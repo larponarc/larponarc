@@ -36,6 +36,9 @@ impl Lower<'_> {
     /// already clears every other bit), sign bytes of one source become one arithmetic shift and
     /// a mask (omitted for `0xFFFF_FFFF`), and `0xFF` bytes fold into one constant.
     pub(super) fn perm_constant(&mut self, a: V, b: V, sel: u32) -> V {
+        if super::host_is_intel() {
+            return self.perm_constant_intel(a, b, sel);
+        }
         let c = self.cur;
         // (source, left shift in bits, negative right) -> result bit mask
         let mut moves: Vec<(bool, i32, u32)> = Vec::new();
@@ -104,6 +107,48 @@ impl Lower<'_> {
             r = self.s.m.bin(c, Bin::Or, r, p);
         }
         r
+    }
+
+    /// Intel-safe lowering of constant-selector `v_perm_b32`: extracts each result byte
+    /// independently (shift right, mask `0xFF`, shift left, OR) without coalescing into the
+    /// 4-way `bswap` idiom that Intel IGC on Xe2 miscompiles (`0x0405_0607`).
+    fn perm_constant_intel(&mut self, a: V, b: V, sel: u32) -> V {
+        let c = self.cur;
+        let ff = self.s.m.i32(0xFF);
+        let k16 = self.s.m.i32(16);
+        let k31 = self.s.m.i32(31);
+        let mut r: Option<V> = None;
+        for i in 0..4u32 {
+            let mut lane = match byte(sel >> (8 * i) & 0xFF) {
+                Byte::Data(src, j) => {
+                    let mut x = if src { a } else { b };
+                    if j > 0 {
+                        let sh = self.s.m.i32(8 * j);
+                        x = self.s.m.bin(c, Bin::LShr, x, sh);
+                    }
+                    self.s.m.bin(c, Bin::And, x, ff)
+                }
+                Byte::Sign(src, high) => {
+                    let mut x = if src { a } else { b };
+                    if !high {
+                        x = self.s.m.bin(c, Bin::Shl, x, k16);
+                    }
+                    let x = self.s.m.bin(c, Bin::AShr, x, k31);
+                    self.s.m.bin(c, Bin::And, x, ff)
+                }
+                Byte::Zero => continue,
+                Byte::Ones => ff,
+            };
+            if i > 0 {
+                let at = self.s.m.i32(8 * i);
+                lane = self.s.m.bin(c, Bin::Shl, lane, at);
+            }
+            r = Some(match r {
+                None => lane,
+                Some(acc) => self.s.m.bin(c, Bin::Or, acc, lane),
+            });
+        }
+        r.unwrap_or_else(|| self.s.m.i32(0))
     }
 
     /// `v_perm_b32` with a selector known only at run time. Selector bytes 0-15 index the 16 bytes
@@ -334,6 +379,8 @@ mod tests {
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,
                 lds_meetings: l.lds_meetings,
+                lds_fences: l.lds_fences,
+                cs_group_size: l.cs_group_size,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
             }
@@ -682,8 +729,41 @@ mod tests {
             assert!(ran > 0, "no SM 6.6 device");
         }
 
+        fn hardware_is_intel() -> bool {
+            unsafe {
+                let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                else {
+                    return false;
+                };
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                    return false;
+                }
+                let Some(made) = device else {
+                    return false;
+                };
+                let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                else {
+                    return false;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    return false;
+                };
+                desc.Flags & 2 == 0 && desc.VendorId == 0x8086
+            }
+        }
+
         #[test]
         fn perm_b32_constant_and_dynamic_selectors_match_rdna2() {
+            struct RestoreIntel(Option<bool>);
+            impl Drop for RestoreIntel {
+                fn drop(&mut self) {
+                    crate::emit::lower::TEST_HOST_INTEL.set(self.0);
+                }
+            }
+            let _intel = RestoreIntel(
+                crate::emit::lower::TEST_HOST_INTEL.replace(Some(hardware_is_intel())),
+            );
             fn perm_model(a: u32, b: u32, sel: u32) -> u32 {
                 let mut out = 0;
                 for i in 0..4 {
@@ -715,6 +795,7 @@ mod tests {
             let b = 0x11_99_22_FFu32;
             let sels = [
                 0x0405_0607u32,
+                0x0001_0203,
                 0x0504_0100,
                 0x0302_0100,
                 0x0A0A_0504,

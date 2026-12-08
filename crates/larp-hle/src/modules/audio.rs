@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
@@ -519,7 +519,6 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
             lock(&CARRIES).kept.clear();
-            lock(&SEEN_FLOWGRAPHS).clear();
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -654,7 +653,69 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// A frame that ran past the end of an input buffer, read on into the
+    /// next ([`decode_across`]).
+    head: Option<FrameHead>,
+    /// Since when both inputs are dry, while the tail waits for a refill
+    /// ([`hold`]).
+    dry_since: Option<Instant>,
     trace: Trace,
+}
+
+/// `LARP_XMA_HOLD_MS=<ms>` (50; `0` off; at most 1000): when both inputs run
+/// dry, the tail waits this long for the title to refill one before it goes
+/// out and the decoder starts cold; the error status is set at once either
+/// way (DelusionFix 1.6.0 / frontier 4b46e2e).
+fn hold() -> std::time::Duration {
+    if cfg!(test) {
+        return std::time::Duration::ZERO;
+    }
+    static MS: OnceLock<u64> = OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("LARP_XMA_HOLD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(50)
+            .min(1000)
+    }))
+}
+
+/// The packets of a frame that runs past the end of input `input`, from the
+/// one it starts in, and the bit it starts at in them (DelusionFix 1.6.0).
+struct FrameHead {
+    packets: Vec<u8>,
+    start: usize,
+    input: u32,
+}
+
+/// `LARP_XMA_CARRY` (on; `0` off): a frame split across the title's two
+/// input buffers is read whole across them ([`decode_across`]) instead of
+/// lost at the seam (a click).
+fn carry_split_frames() -> bool {
+    static CARRY: OnceLock<bool> = OnceLock::new();
+    *CARRY.get_or_init(|| std::env::var_os("LARP_XMA_CARRY").is_none_or(|v| v != "0"))
+}
+
+/// Sets SSE FTZ+DAZ on the calling audio decoder thread so decaying voices
+/// do not stall on x86 denormals (`LARP_DENORMALS=keep` disables).
+fn flush_decoder_denormals() {
+    if std::env::var("LARP_DENORMALS")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("keep"))
+    {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        const FTZ_DAZ: u32 = (1 << 15) | (1 << 6);
+        let mut csr = 0u32;
+        // SAFETY: reads/writes calling thread's MXCSR denormal flags only.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
 }
 
 const SLOT_INACTIVE: u8 = 0;
@@ -743,7 +804,14 @@ impl Context {
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // Atomic: the title writes other fields of the same words (input sizes and valid bits in
+        // word 0, input 1's size in word 1) while the context is enabled, and a plain read and
+        // write back would undo a write of the title's that came in between (frontier bdbfdeb).
+        // SAFETY: as above; the context array's words are 4-byte aligned.
+        let w = unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.add(word)) };
+        let _ = w.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some((v & !mask) | ((value << shift) & mask))
+        });
     }
 
     /// The caller holds this slot's ring lock. Copying all words here
@@ -862,6 +930,8 @@ impl Xma {
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            head: None,
+            dry_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1044,6 +1114,39 @@ fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
     }
 }
 
+/// The frame `head` began at the end of the other input, read on into this
+/// one (`data`, input `current`) and decoded; the read position then after
+/// it. False where the two do not join ([`xma::read_frame_across`]): the
+/// input is read from its own first frame as before (DelusionFix 1.6.0).
+fn decode_across(context: &mut DecoderContext<'_>, voice: &mut Voice, current: u32, data: &[u8], head: FrameHead) -> bool {
+    let seam = head.packets.len() / xma::PACKET_BYTES;
+    let mut joined = head.packets;
+    joined.extend_from_slice(data);
+    let Ok(frame) = xma::read_frame_across(&joined, head.start, seam) else {
+        return false;
+    };
+    let channels = context.channels();
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    voice.scratch.clear();
+    voice.trace.frames += 1;
+    if let Err(error) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
+        voice.trace.bad_frames += 1;
+        tracing::debug!(%error, "XMA frame spanning two inputs did not decode");
+    }
+    let skip = (voice.skip * channels).min(voice.scratch.len());
+    voice.skip -= skip / channels;
+    voice.pcm.extend(&voice.scratch[skip..]);
+    let next = frame
+        .next
+        .and_then(|at| at.checked_sub(seam * xma::PACKET_BYTES * 8))
+        .unwrap_or(0);
+    if next == 0 {
+        context.set_field(0, 20 + current, 1, 0);
+    }
+    context.set_field(2, 0, 26, next as u32);
+    true
+}
+
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
@@ -1060,6 +1163,10 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             context.set_field(2, 26, 6, 0);
         }
     }
+    if valid != 0 && voice.dry_since.take().is_some() && context.field(2, 26, 5) == INPUT_INVALID {
+        // Refilled during the hold: the decoder's overlap and the partial block carry on.
+        context.set_field(2, 26, 6, 0);
+    }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
@@ -1067,7 +1174,20 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             // Out of input: what the decoder carries goes to the overlap
             // buffer for the context after this one (the decoder keeps it
             // too, should the title refill this one); without a buffer, the
-            // overlap tail, then nothing.
+            // overlap tail, then nothing. The title learns it is dry at once; the
+            // tail first waits for a refill that would continue the stream ([`hold`]).
+            let hold = hold();
+            if !hold.is_zero() {
+                let since = *voice.dry_since.get_or_insert_with(|| {
+                    context.set_field(2, 26, 5, INPUT_INVALID);
+                    context.set_field(2, 31, 1, 1);
+                    Instant::now()
+                });
+                if since.elapsed() < hold {
+                    return false;
+                }
+                voice.dry_since = None;
+            }
             if let Some(decoder) = &mut voice.decoder
                 && !save_carry(context.words, decoder)
             {
@@ -1076,6 +1196,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 voice.pcm.extend(&voice.scratch);
             }
             voice.ended = true;
+            voice.head = None;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -1089,16 +1210,34 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
+    let head = voice.head.take();
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
+    // A frame the other input ended in the middle of goes on at this one's start.
+    if let Some(head) = head
+        && head.input != current
+        && at < 32
+        && decode_across(context, voice, current, data, head)
+    {
+        return true;
+    }
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
     let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
-        // This input is used up.
+        // This input is used up; a frame it ends in the middle of is kept for the next
+        // (not while looping: the loop goes back into this input).
+        if carry_split_frames() && context.field(0, 12, 8) == 0 && xma::crosses_end(data, at) {
+            let packet = at / (xma::PACKET_BYTES * 8);
+            voice.head = Some(FrameHead {
+                packets: data[packet * xma::PACKET_BYTES..].to_vec(),
+                start: at % (xma::PACKET_BYTES * 8),
+                input: current,
+            });
+        }
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -1237,24 +1376,31 @@ fn voice_log(xma: &Xma) {
 /// threads starved the decoder: a voice's output ring ran dry under a
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
+/// rather keeps the decoder out of the way of everything sets 0.
 fn wake_decoder() {
-    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
-    let Some(thread) = DECODER.get_or_init(|| {
+    let thread = DECODER.get_or_init(|| {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-        decoder_thread(std::thread::Builder::new()
+        // `LARP_AUDIO_PRIORITY` (on; `0` off: `LARP_XMA_PRIORITY` as before): the decoder
+        // runs time critical in the "Pro Audio" multimedia class, as the host's own audio
+        // threads do; at 15-30 fps with long hitches every core is busy and a decoder of
+        // ordinary priority is set aside, a ring runs dry: a crackle (DelusionFix 1.6.0).
+        let pro_audio = std::env::var("LARP_AUDIO_PRIORITY").map_or(true, |v| v.trim() != "0");
+        std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                flush_decoder_denormals();
                 #[cfg(windows)]
-                if priority != 0 {
+                if pro_audio {
+                    tracing::info!(priority = raise_for_audio(), "XMA decoder: thread (LARP_AUDIO_PRIORITY)");
+                } else if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                    tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                 }
@@ -1274,28 +1420,36 @@ fn wake_decoder() {
                     }
                     PARKED.store(false, Ordering::Release);
                 }
-            }))
-    }) else {
-        return;
-    };
+            })
+            .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+    });
     DIRTY.store(true, Ordering::SeqCst);
     if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
         thread.unpark();
     }
 }
 
-/// The decoder thread `spawned`, if it started. One that did not start is
-/// logged, and nothing takes its place: it used to be the calling thread,
-/// which never decodes, so every XMA voice stayed silent without a word.
-fn decoder_thread<T>(
-    spawned: std::io::Result<std::thread::JoinHandle<T>>,
-) -> Option<std::thread::Thread> {
-    match spawned {
-        Ok(handle) => Some(handle.thread().clone()),
-        Err(error) => {
-            tracing::error!(%error, "XMA decoder thread did not start: XMA voices stay silent");
-            None
-        }
+/// Raises the calling thread for audio: time critical, and the "Pro Audio"
+/// multimedia class (MMCSS) where Windows gives it. What it got, for the log.
+#[cfg(windows)]
+fn raise_for_audio() -> &'static str {
+    use windows_sys::Win32::System::Threading::{
+        AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
+    let mut index = 0u32;
+    // SAFETY: settings of the calling thread; `name` is NUL-terminated and
+    // outlives the call. The class handle lives as long as the thread.
+    let (critical, mmcss) = unsafe {
+        (
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0,
+            !AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index).is_null(),
+        )
+    };
+    match (mmcss, critical) {
+        (true, _) => "Pro Audio (MMCSS)",
+        (false, true) => "time critical (MMCSS refused)",
+        (false, false) => "normal (raising refused)",
     }
 }
 
@@ -1330,15 +1484,6 @@ const UNREGISTER_MESSAGES: u32 = 3;
 const FLOWGRAPH_COMPLETED: u32 = 0x02;
 const COMMAND_COMPLETED: u32 = 0x10;
 const DISCONNECTED: u32 = 0x80;
-
-/// Flowgraphs the title asked us to load. We acknowledge these requests but
-/// do not execute the SHAPE graph yet; report each ID once so silent voices
-/// can be tied to the missing host-side processing without flooding the log.
-static SEEN_FLOWGRAPHS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
-
-fn should_report_flowgraph(seen: &mut BTreeSet<u32>, flowgraph: u32) -> bool {
-    seen.insert(flowgraph)
-}
 
 /// Audio frames of 128 samples at 48 kHz.
 const FRAMES_PER_SECOND: u64 = 375;
@@ -1497,12 +1642,6 @@ extern "system" fn submit(
         UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
             let flowgraph = word(1).unwrap_or(0);
-            if should_report_flowgraph(&mut lock(&SEEN_FLOWGRAPHS), flowgraph) {
-                tracing::warn!(
-                    flowgraph,
-                    "audio flowgraph acknowledged without processing (SHAPE graph execution is not emulated)"
-                );
-            }
             state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
         }
         _ if xma_command(command, word) => {}
@@ -1892,6 +2031,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: true,
+            head: None,
+            dry_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2244,6 +2385,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: false,
+            head: None,
+            dry_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2403,6 +2546,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: false,
+            head: None,
+            dry_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2431,14 +2576,6 @@ mod tests {
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
         ApuFree(input);
-    }
-
-    #[test]
-    fn each_unprocessed_audio_flowgraph_is_reported_once() {
-        let mut seen = BTreeSet::new();
-        assert!(should_report_flowgraph(&mut seen, 0x1234));
-        assert!(!should_report_flowgraph(&mut seen, 0x1234));
-        assert!(should_report_flowgraph(&mut seen, 0x5678));
     }
 
     #[test]
@@ -2568,6 +2705,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: true,
+            head: None,
+            dry_since: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2587,21 +2726,6 @@ mod tests {
             assert_eq!(i16::from_le_bytes(*chunk), (i as i16 - 64) * 10);
         }
         ApuFree(output);
-    }
-
-    /// A decoder thread that does not start leaves no decoder to wake. It
-    /// used to be replaced by the calling thread, which never decodes, so
-    /// every XMA voice stayed silent and nothing said why.
-    #[test]
-    fn a_decoder_thread_that_does_not_start_is_not_the_caller() {
-        let failed: std::io::Result<std::thread::JoinHandle<()>> =
-            Err(std::io::Error::other("injected spawn failure"));
-        assert!(decoder_thread(failed).is_none());
-        let handle = std::thread::Builder::new().spawn(|| {}).unwrap();
-        let id = handle.thread().id();
-        let started = decoder_thread(Ok(handle)).expect("a started thread is the decoder");
-        assert_eq!(started.id(), id);
-        assert_ne!(started.id(), std::thread::current().id());
     }
 }
 

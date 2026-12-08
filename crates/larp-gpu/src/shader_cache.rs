@@ -72,17 +72,19 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), whether AMD BVH atomic fences are active, and the
+        // for them then), whether AMD BVH atomic fences are active, the
         // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
-        // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
+        // `LARP_JOIN_EDGES`), and the Intel defaults (`LARP_LDS_WAVE_FENCE`,
+        // `host_is_intel`): their names in `SWITCHES` below see only what
         // the environment says.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
-            u8::from(larp_shader::emit::coherent_views_enabled()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::lds_wave_fence_on()),
+            u8::from(larp_shader::emit::host_is_intel()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
@@ -112,8 +114,58 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let shader = larp_shader::emit::translate(c).map_err(|e| e.to_string())?;
+        record_lds_fence(c, &shader);
+        Ok(shader)
+    };
     translation(container, "shader.dxil", translate)
+}
+
+static LDS_FENCED_PROGRAMS: AtomicU64 = AtomicU64::new(0);
+static LDS_FENCED_SMALL: AtomicU64 = AtomicU64::new(0);
+
+/// Distinct freshly translated compute programs that received LDS wave fences,
+/// and how many of them have `group <= 32`.
+pub(crate) fn lds_fence_counts() -> (u64, u64) {
+    (
+        LDS_FENCED_PROGRAMS.load(Ordering::Relaxed),
+        LDS_FENCED_SMALL.load(Ordering::Relaxed),
+    )
+}
+
+fn record_lds_fence(container: &[u8], shader: &HostShader) {
+    if shader.lds_fences == 0 {
+        return;
+    }
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+    let hash = u64::from_be_bytes(
+        blake3::hash(container).as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    );
+    let newly_seen = SEEN
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hash);
+    if !newly_seen {
+        return;
+    }
+    let total = LDS_FENCED_PROGRAMS.fetch_add(1, Ordering::Relaxed) + 1;
+    if shader.cs_group_size > 0 && shader.cs_group_size <= 32 {
+        LDS_FENCED_SMALL.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            hash = %format!("{hash:016x}"),
+            group = shader.cs_group_size,
+            fences = shader.lds_fences,
+            "lds fence: compute program with group <= 32"
+        );
+    }
+    if total == 1 || total.is_power_of_two() || total.is_multiple_of(100) {
+        let small = LDS_FENCED_SMALL.load(Ordering::Relaxed);
+        tracing::info!(programs = total, small_group_le32 = small, "lds fence: {total} programs");
+    }
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -322,6 +374,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
     for n in s.lds_meetings {
         word(&mut out, n);
     }
+    word(&mut out, s.lds_fences);
+    word(&mut out, s.cs_group_size);
     word(&mut out, s.constant_reads.len() as u32);
     for &(slot, dword, end, computed) in &s.constant_reads {
         for value in [u32::from(slot), dword, end, computed] {
@@ -408,6 +462,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let half_accesses = r.word()?;
     let lds_meetings = [r.word()?, r.word()?];
+    let lds_fences = r.word()?;
+    let cs_group_size = r.word()?;
     let n = r.word()? as usize;
     let mut constant_reads = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -431,6 +487,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_views,
         half_accesses,
         lds_meetings,
+        lds_fences,
+        cs_group_size,
         constant_reads,
         slot_views,
     })

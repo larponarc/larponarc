@@ -22,9 +22,35 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// Whether each opened host list takes its own dedicated allocator instead of
+/// sharing one per thread/frame (`LARP_ALLOCATOR_PER_LIST`, auto-on for Intel
+/// GPUs `0x8086`).
+///
+/// On Intel Arc Battlemage (`32.0.101.9175`), sharing one allocator across many
+/// lists grows its command memory past the first 64 KiB piece (`0x8000_xxxx_f000`),
+/// triggering `DXGI_ERROR_DEVICE_HUNG` GPU page faults; paired with
+/// `LARP_LIST_CUT`, one allocator per list keeps every allocator within its
+/// first piece and `FREE` keeps all allocators alive for reuse.
+fn per_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => false,
+            Some("1" | "on" | "true") => true,
+            _ => crate::host::is_intel(),
+        };
+        if on {
+            tracing::info!(
+                "command allocators: one allocator per host list (LARP_ALLOCATOR_PER_LIST=0: share per thread/frame)"
+            );
+        }
+        on
+    })
+}
 
 /// The kinds of allocator: for direct lists (both host queues run them,
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
@@ -123,46 +149,17 @@ struct Taken {
     by_kind: [Vec<Arc<Pooled>>; 2],
 }
 
-fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
-    for item in items.drain(..) {
-        consume(item);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::drain_preserving_capacity;
-
-    #[test]
-    fn draining_allocators_keeps_the_per_kind_vector_allocation() {
-        let mut allocators = Vec::with_capacity(8);
-        allocators.extend([1, 2, 3]);
-        let allocation = allocators.as_ptr();
-        let capacity = allocators.capacity();
-        let mut released = Vec::new();
-
-        drain_preserving_capacity(&mut allocators, |allocator| released.push(allocator));
-
-        assert_eq!(released, [1, 2, 3]);
-        assert!(allocators.is_empty());
-        assert_eq!(allocators.as_ptr(), allocation);
-        assert_eq!(allocators.capacity(), capacity);
-    }
-}
-
 impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for kind in &mut self.by_kind {
-            drain_preserving_capacity(kind, |pooled| {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
-                    free(pooled);
-                }
-            });
+        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
+            let mut state = lock(&pooled);
+            state.taken = false;
+            if state.leases == 0 {
+                drop(state);
+                free(pooled);
+            }
         }
     }
 }
@@ -185,30 +182,36 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = TAKEN
-        .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
-            let mut taken = taken.borrow_mut();
-            if taken.frame != frame {
-                taken.let_go();
-                taken.frame = frame;
-            }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
-            match found {
-                Some(p) => Ok(p),
-                None => {
-                    let p = take(kind, true)?;
-                    claim(&p, frame);
-                    taken.by_kind[kind].push(p.clone());
-                    Ok(p)
+    let pooled = if per_list() {
+        let p = take(kind, false)?;
+        claim(&p, frame);
+        p
+    } else {
+        TAKEN
+            .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
+                let mut taken = taken.borrow_mut();
+                if taken.frame != frame {
+                    taken.let_go();
+                    taken.frame = frame;
                 }
-            }
-        })
-        .unwrap_or_else(|_| {
-            // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
-            claim(&p, frame);
-            Ok(p)
-        })?;
+                let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+                match found {
+                    Some(p) => Ok(p),
+                    None => {
+                        let p = take(kind, true)?;
+                        claim(&p, frame);
+                        taken.by_kind[kind].push(p.clone());
+                        Ok(p)
+                    }
+                }
+            })
+            .unwrap_or_else(|_| {
+                // The thread is ending: one allocator for this list alone.
+                let p = take(kind, false)?;
+                claim(&p, frame);
+                Ok(p)
+            })?
+    };
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
@@ -292,16 +295,15 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// Since the last report (diagnostics): host lists sent that hold no work
-/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
-/// texture state or bottom-of-pipe write; barriers on no texture and state
-/// alone do not count).
+/// Since the last report (diagnostics): untouched host lists skipped without
+/// submission (`crate::host::HostList::untouched`: no draw, dispatch, copy,
+/// clear, texture state, barrier, or bottom-of-pipe write).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// A host list with no work by that measure was sent (diagnostics).
+/// An untouched host list with no work was skipped without submission (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn sent_untouched() {
+pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
@@ -312,7 +314,7 @@ pub(crate) fn log(frames: f64) {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
-        "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
+        "; host lists skipped as untouched (no work or barriers) {:.1}",
         UNTOUCHED.swap(0, Relaxed) as f64 / frames
     );
     #[cfg(not(feature = "diagnostics"))]

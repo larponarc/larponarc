@@ -172,8 +172,8 @@ fn catalog_shares_registered_shader_payloads() {
         assert_eq!(listed.len(), CONTAINER_COUNT);
         for (recipe, owner) in listed.iter().zip(&live) {
             assert_eq!(
-                recipe.shaders(),
-                &[("compute", u64::from_str_radix(&owner.hash, 16).unwrap())]
+                recipe.shaders.as_slice(),
+                &[("compute", owner.hash.clone())]
             );
         }
         let payload = CONTAINER_COUNT * CONTAINER_SIZE;
@@ -233,17 +233,16 @@ fn catalog_shares_registered_shader_payloads() {
     for shader in [&first[0], &first[1], &second[1]] {
         assert_eq!(counts.get(&shader.hash), Some(&1));
     }
-    let recipes_bytes = std::fs::read(recipes_path).unwrap();
-    let (listed, _) = parse(&recipes_bytes);
+    let (listed, _) = parse(&std::fs::read(recipes_path).unwrap());
     for shaders in [&first, &second] {
         let stages: Vec<_> = shaders
             .iter()
-            .map(|shader| (shader.stage, u64::from_str_radix(&shader.hash, 16).unwrap()))
+            .map(|shader| (shader.stage, shader.hash.clone()))
             .collect();
         assert_eq!(
             listed
                 .iter()
-                .filter(|recipe| recipe.shaders() == stages.as_slice())
+                .filter(|recipe| recipe.shaders == stages)
                 .count(),
             1
         );

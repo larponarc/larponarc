@@ -106,14 +106,12 @@ pub(crate) struct HostHeap {
     /// whole ring under the lock every taker needs. (A free run that lies
     /// across the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
-    /// View heaps: the bytes per element of the buffer view at each title
-    /// slot, for shaders that pick a buffer by an index they compute
+    /// View heaps: the bytes per element of the buffer view at each host
+    /// slot (plus `VIEW_INTEGER`/`VIEW_SIGNED` bits), for shaders that pick a
+    /// buffer by index or issue buffer atomics through typed integer views
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
-    /// Shadow copy of `strides` in normal RAM so no-op writes skip touching
-    /// write-combined GPU memory (avoiding PCIe WC buffer flushes on subsequent locks).
-    strides_held: Box<[std::sync::atomic::AtomicU32]>,
+    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping ([`Strides`]).
+    strides: Option<(ID3D12Resource, u64, std::sync::Arc<Strides>)>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -219,6 +217,26 @@ fn view_kind(view: &View) -> u32 {
         Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
         Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
+    }
+}
+
+/// The `SLOT_STRIDES` dword for `view`: its element stride OR'ed with
+/// `VIEW_INTEGER` / `VIEW_SIGNED` when it is a typed integer buffer view
+/// (0 for non-buffer views).
+pub(super) fn view_stride_word(view: &View) -> u32 {
+    view_stride(view).unwrap_or(0) | view_kind(view)
+}
+
+/// Guarantees `SLOT_SHIFTS == 0` for any 4-byte typed integer buffer view
+/// (`VIEW_INTEGER | 4`), whose element index for `buffer_atomic_*` is `off >> 2`
+/// relative to the start of the typed view.
+pub(super) fn shift_for_stride(shift: u32, stride_word: u32) -> u32 {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_STRIDE_BITS};
+    if (stride_word & (VIEW_INTEGER | VIEW_STRIDE_BITS)) == (VIEW_INTEGER | 4) {
+        debug_assert_eq!(shift, 0, "typed 4-byte integer buffer view must have SLOT_SHIFTS == 0");
+        0
+    } else {
+        shift
     }
 }
 
@@ -513,7 +531,8 @@ impl HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot");
+        let strides = table("element strides by view heap slot")
+            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Strides::new(data as *mut u32))));
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
@@ -525,6 +544,13 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        if !sampler {
+            assert!(
+                slots_end <= larp_shader::emit::SLOT_STRIDES_COUNT,
+                "host view heap slots_end ({slots_end}) exceeds SLOT_STRIDES_COUNT ({})",
+                larp_shader::emit::SLOT_STRIDES_COUNT,
+            );
+        }
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
@@ -557,12 +583,6 @@ impl HostHeap {
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
-                let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
-                (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
-            } else {
-                Box::new([])
-            },
             strides,
             shifts,
             buffers: Mutex::default(),
@@ -586,7 +606,8 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            let strides = h.strides.as_ref().map(|s| s.2.clone());
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
@@ -1181,6 +1202,12 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
     }
 
+    /// Host slot `index` now holds a view with stride/kind word `stride_val`
+    /// (`larp_shader::emit::SLOT_STRIDES`).
+    pub(crate) fn set_stride(&self, index: u32, stride_val: u32) {
+        write_stride(self.strides.as_ref().map(|s| &*s.2), index, stride_val);
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
@@ -1346,22 +1373,7 @@ impl HostHeap {
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
         let stride_val = stride.unwrap_or(0) | kind;
-        if let Some((_, _, data)) = &self.strides
-            && index < larp_shader::emit::SLOT_STRIDES_COUNT
-        {
-            let write_wc = if opt
-                && let Some(held) = self.strides_held.get(index as usize)
-            {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
-            } else {
-                true
-            };
-            if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
-            }
-        }
+        self.set_stride(index, stride_val);
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         if opt
@@ -1434,6 +1446,7 @@ impl HostHeap {
             null_view(self.cpu(index));
         }
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, 0);
         if !self.held_by_lists(index) {
@@ -1461,7 +1474,10 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+        let stride_word = if kept.is_some() { view_stride_word(view) } else { 0 };
+        let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), stride_word);
+        self.set_shift(index, shift);
+        self.set_stride(index, stride_word);
         let kept = kept.map(|k| k.0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
@@ -1477,6 +1493,7 @@ impl HostHeap {
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
         null_for(view, self.cpu(index));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -1540,6 +1557,7 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep_shown(index, buffer);
     }
 
@@ -1548,6 +1566,7 @@ impl HostHeap {
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep(index, None);
     }
 
@@ -1582,6 +1601,7 @@ impl HostHeap {
             crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
         };
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         self.keep_shown(index, buffer);
     }
 
@@ -1590,6 +1610,7 @@ impl HostHeap {
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         self.keep(index, None);
         self.set_shift(index, 0);
+        self.set_stride(index, 0);
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1976,7 +1997,8 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), view_stride_word(&view));
+            self.set_shift(index, shift);
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
@@ -2382,6 +2404,40 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// out: the unlock of the lock its maker holds, at every view made. So a
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
+/// A view heap's table of element strides and typed integer view flags
+/// (`larp_shader::emit::SLOT_STRIDES`), mirrored in normal RAM so no-op writes
+/// skip write-combined GPU memory.
+pub(crate) struct Strides {
+    card: *mut u32,
+    held: Box<[std::sync::atomic::AtomicU32]>,
+}
+// SAFETY: the mapping stands for the run; a slot's dword is updated atomically
+// in `held` and written volatile to the upload mapping ([`write_stride`]).
+unsafe impl Send for Strides {}
+// SAFETY: as above.
+unsafe impl Sync for Strides {}
+
+impl Strides {
+    fn new(card: *mut u32) -> Self {
+        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
+        Self { card, held }
+    }
+}
+
+pub(super) fn write_stride(strides: Option<&Strides>, index: u32, val: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some((strides, held)) = strides.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
+        return;
+    };
+    if held.swap(val, Relaxed) == val {
+        return;
+    }
+    // SAFETY: inside the mapping; shaders read it while we write.
+    unsafe { strides.card.add(index as usize).write_volatile(val) };
+}
+
 pub(crate) struct Shifts {
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
@@ -3023,11 +3079,10 @@ fn buffer_srv_on(
         );
         return None;
     }
-    // Typed views reach all their bytes on Arc (`crate::arc`).
-    if !raw && stride == 0 && crate::arc::wide_typed_views() {
+    // Typed views reach all their bytes on Intel (`crate::arcextra`).
+    if !raw && stride == 0 && crate::arcextra::wide_typed_views() {
         let bytes = crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0);
-        let made = crate::arc::wide_typed(bytes, first, count, width);
-        desc.Anonymous.Buffer.NumElements = made;
+        desc.Anonymous.Buffer.NumElements = crate::arcextra::wide_typed(bytes, first, count, width);
     }
     // The console has no component mapping; one the host does not know is the default's.
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
@@ -3146,11 +3201,10 @@ fn buffer_uav(
         );
         return None;
     }
-    // Typed views reach all their bytes on Arc (`crate::arc`).
-    if !raw && stride == 0 && crate::arc::wide_typed_views() {
+    // Typed views reach all their bytes on Intel (`crate::arcextra`).
+    if !raw && stride == 0 && crate::arcextra::wide_typed_views() {
         let bytes = crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0);
-        let made = crate::arc::wide_typed(bytes, first, count, width);
-        desc.Anonymous.Buffer.NumElements = made;
+        desc.Anonymous.Buffer.NumElements = crate::arcextra::wide_typed(bytes, first, count, width);
     }
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
@@ -4603,32 +4657,6 @@ mod tests {
     fn the_host_takes_every_null_view_description() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::core::Interface;
-        // Turning the debug layer on removes every device the process has
-        // made already, the host's that the other hardware tests share among
-        // them, and every later one then fails to make a device (0x887A0007).
-        // So this runs in a process of its own.
-        const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let out =
-                std::process::Command::new(std::env::current_exe().expect("this test binary"))
-                    .args([
-                        "--exact",
-                        "descriptor::host::tests::the_host_takes_every_null_view_description",
-                        "--ignored",
-                        "--test-threads=1",
-                    ])
-                    .env(CHILD, "1")
-                    .output()
-                    .expect("the test binary started again");
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            // One test run: a name that matches none passes with 0.
-            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
-            return;
-        }
         // SAFETY: plain D3D12 calls on objects made here; slot 0 of the heap.
         unsafe {
             let mut debug: Option<ID3D12Debug> = None;

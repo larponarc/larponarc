@@ -320,6 +320,8 @@ mod gpu {
             half_views: l.half_views,
             half_accesses: l.half_accesses,
             lds_meetings: l.lds_meetings,
+            lds_fences: l.lds_fences,
+            cs_group_size: l.cs_group_size,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
         };
@@ -1471,25 +1473,22 @@ mod gpu {
         ops[at + 1..].iter().map(String::as_str).collect()
     }
 
-    /// An atomic through a view the program picks from the heap is a typed
-    /// one at the element where the host's table marks the slot's view as
-    /// one of a 32-bit integer format (a typed view on the host, unsigned
-    /// or signed as the table says), raw
-    /// elsewhere; one through the table's view stays raw alone.
+    /// An atomic through a view picked from the heap or bound through a
+    /// descriptor table is a typed one at the element where the host's table
+    /// marks the slot's view as one of a 32-bit integer format (a typed view on
+    /// the host, unsigned or signed as the table says), raw elsewhere.
     #[test]
     fn heap_atomics_go_typed_through_integer_views_and_raw_elsewhere() {
         for (op, name) in [(0x32, "atomicBinOp.i32"), (0x31, "atomicCompareExchange.i32")] {
-            let ops = atomic_ops(op, true);
-            for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
-                let typed = after(&ops, handle);
-                assert_eq!(typed.iter().find(|o| o.starts_with("atomic")), Some(&name), "{handle}: {ops:?}");
+            for heap in [true, false] {
+                let ops = atomic_ops(op, heap);
+                for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
+                    let typed = after(&ops, handle);
+                    assert_eq!(typed.iter().find(|o| o.starts_with("atomic")), Some(&name), "heap={heap} {handle}: {ops:?}");
+                }
+                assert_eq!(ops.iter().filter(|o| *o == name).count(), 3, "heap={heap} two typed and a raw {name}: {ops:?}");
+                assert!(ops.iter().any(|o| o == "handle 0x100b 0x0"), "heap={heap} the raw handle: {ops:?}");
             }
-            assert_eq!(ops.iter().filter(|o| *o == name).count(), 3, "two typed and a raw {name}: {ops:?}");
-            assert!(ops.iter().any(|o| o == "handle 0x100b 0x0"), "the raw handle: {ops:?}");
-
-            let ops = atomic_ops(op, false);
-            assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
-            assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
 }

@@ -144,20 +144,33 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+        // (CommittedRayT): guard behind a real branch on COMMITTED_TRIANGLE_HIT
+        // so missed lanes never invoke Committed* getters (Intel Xe2 IGC fault).
+        let tru = self.s.m.bool(true);
+        let (hit_in, t_in) = if site.needs_t() {
+            let on_hit = self.s.m.new_block();
+            self.s.m.terminate(done, Term::CondBr(hit, on_hit, join));
+            let t = self.s.op(on_hit, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            self.s.m.terminate(on_hit, Term::Br(join));
+            (
+                vec![(tru, on_hit), (fls, done), (fls, c)],
+                Some(vec![(t, on_hit), (no_t, done), (no_t, c)]),
+            )
+        } else {
+            self.s.m.terminate(done, Term::Br(join));
+            (vec![(hit, done), (fls, c)], None)
+        };
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        self.s.m.set_phi(phi, hit_in);
         let mut values = vec![(phi, fls)];
-        if let Some(t) = t {
+        if let Some(t_in) = t_in {
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            self.s.m.set_phi(phi_t, t_in);
             values.push((phi_t, no_t));
         }
         let out = self.end_guarded(gate, &values);
-        Ok(Traced { hit: out[0], t: t.map(|_| out[1]) })
+        Ok(Traced { hit: out[0], t: site.needs_t().then(|| out[1]) })
     }
 
     /// The structure site `s` traces against and its ray, as `inst` (at E) reads them.
@@ -423,14 +436,32 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        let (on_hit, after_hit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(d, Term::CondBr(hit, on_hit, after_hit));
+        let t_h = self.s.op(on_hit, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let front_h = self.s.op(on_hit, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
+        let bary_h = needs_bary.then(|| self.query_barycentrics(on_hit, rq, true));
+        let fields_h = self.query_fields(on_hit, rq, true);
         // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let geometry_h = self.s.op(on_hit, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        self.s.m.terminate(on_hit, Term::Br(after_hit));
+        self.cur = after_hit;
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        let (t, front, geometry, bary, fields) = {
+            let m = &mut self.s.m;
+            let mut join_phi = |ty, hv, mv| {
+                let p = m.phi(after_hit, ty);
+                m.set_phi(p, vec![(hv, on_hit), (mv, d)]);
+                p
+            };
+            let t = join_phi(f32t, t_h, no_t);
+            let front = join_phi(i1, front_h, fls);
+            let geometry = join_phi(i32t, geometry_h, zero);
+            let bary = bary_h.map(|[bi, bj]| [join_phi(f32t, bi, no_t), join_phi(f32t, bj, no_t)]);
+            let fields: Vec<V> = fields_h.into_iter().map(|v| join_phi(i32t, v, zero)).collect();
+            (t, front, geometry, bary, fields)
+        };
         let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
@@ -438,7 +469,7 @@ impl<'a> Lower<'a> {
         let j = self.cur;
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
         let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].to_vec();
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {

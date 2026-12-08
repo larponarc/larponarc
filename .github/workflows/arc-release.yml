@@ -46,26 +46,26 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $root = 'dist/LarpCity-1.2.4-arc'
+          $root = 'dist/Larp-B580'
           New-Item -ItemType Directory -Force "$root/bin/dlss", "$root/bin/fsr", "$root/docs" | Out-Null
           Copy-Item target/release/larp.exe "$root/bin/"
           Copy-Item target/shader-replace "$root/bin/shader-replace" -Recurse
           Copy-Item docs/launchers/*.bat $root
           Copy-Item docs/*.md, docs/controls.example.ini "$root/docs/"
-          Copy-Item LICENSE, ARC-BUILD.md $root
+          Copy-Item LICENSE, ARC-ADDITIONS.md, docs/INTEL-ARC-B580.md $root
           # The Visual C++ runtime, so no redistributable has to be installed.
           $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath
           $crt = Get-ChildItem "$vs/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
           Copy-Item "$($crt.FullName)/*.dll" "$root/bin/"
           & "$root/bin/larp.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "larp.exe --help failed: $LASTEXITCODE" }
-          Compress-Archive -Path $root -DestinationPath dist/LarpCity-1.2.4-arc-windows-x64.zip
+          Compress-Archive -Path $root -DestinationPath dist/Larp-B580-windows-x64.zip
 
       - name: Upload the package
         uses: actions/upload-artifact@v4
         with:
-          name: LarpCity-1.2.4-arc-windows-x64
-          path: dist/LarpCity-1.2.4-arc-windows-x64.zip
+          name: Larp-B580-windows-x64
+          path: dist/Larp-B580-windows-x64.zip
           if-no-files-found: error
 
       - name: Upload logs

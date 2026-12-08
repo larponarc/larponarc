@@ -454,7 +454,10 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let (each, _, _, streamline) = super::generation();
-            let shown = if streamline {
+            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let shown = if let Some(shown_each) = xess {
+                (n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(shown_each))
+            } else if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
@@ -529,6 +532,19 @@ mod sampler {
                     format!("{busy}  {copied:.0} MB/frame"),
                     Tone::Value,
                 ));
+            }
+            if let Some(xess_ms) = crate::xess::overlay_gpu_ms() {
+                rows.push(line("XeSS", format!("{xess_ms:.2} ms"), Tone::Value));
+            }
+            if let Some((v, shown_each)) = crate::xefg::status() {
+                rows.push(line("FG", format!("XeSS {v} {shown_each}x"), Tone::Rgb(GENERATED)));
+            } else if crate::xefg::presents() {
+                rows.push(line("FG", "XeSS (waiting)".to_owned(), Tone::Dim));
+            }
+            if let Some(t) = larp_core::telemetry::overlay() {
+                rows.push(line("Guest", format!("{:.1} ms  cuts {:.0}", t.guest_ms, t.cuts_per_frame), Tone::Value));
+                rows.push(line("Waits", format!("PSO {:.1}  Fnc {:.1} ms", t.pso_wait_ms, t.fence_wait_ms), Tone::Value));
+                rows.push(line("#UD", format!("{:.0}/s  ({})", t.ud_per_s, t.ud_total), Tone::Value));
             }
             // Memory: the process's committed private memory, labelled
             // Commit, not RAM: it counts pages committed whether in the PC's
